@@ -1,0 +1,80 @@
+# Rudini's frequent jobs. Vercel Hobby runs crons at most once a day, so GitHub runs these instead:
+#   automations hourly: birthday and win-back go out at 10:00 in each shop's own time zone, so the job
+#                       must run every hour (lib/jobs/automation-queue.ts checks the local hour)
+#   deliveries every 15 min: re-queues messages whose wallet updates lost their outbox row and drains
+#                       the push outbox (the outbox's own kick and chain do most of the sending)
+# vercel.json keeps the daily jobs (billing, cleanup) and a daily automations + deliveries run as a backstop.
+# Minutes avoid :00, when GitHub delays or drops the most scheduled runs.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   RUDINI_SITE_URL  the production origin that answers without a redirect: https://tryrudini.com (www redirects)
+#   CRON_SECRET      the same value as CRON_SECRET in the Vercel project (Production)
+# GitHub may start a scheduled run late or skip one; the jobs catch up on the next run.
+# The repository is public, so its Actions logs are too: the step prints only the HTTP status and counts.
+name: Rudini crons
+
+on:
+  schedule:
+    - cron: '5 * * * *'          # automations
+    - cron: '7,22,37,52 * * * *' # deliveries
+    - cron: '30 9 1 * *'         # keepalive: GitHub turns schedules off after 60 days without repo activity
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Job to run now
+        required: true
+        default: automations
+        type: choice
+        options: [automations, deliveries, push, cleanup]
+
+permissions: {}
+
+jobs:
+  run:
+    if: github.event.schedule != '30 9 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    concurrency:
+      group: rudini-cron-${{ inputs.job || (github.event.schedule == '5 * * * *' && 'automations') || 'deliveries' }}
+      cancel-in-progress: false
+    steps:
+      - name: Call the job
+        env:
+          SITE: ${{ secrets.RUDINI_SITE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          JOB: ${{ inputs.job || (github.event.schedule == '5 * * * *' && 'automations') || 'deliveries' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SITE:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::Add the RUDINI_SITE_URL and CRON_SECRET repository secrets"; exit 1
+          fi
+          # no redirects followed: curl would drop the Authorization header on a host change
+          code=$(curl -sS -o body.json -w '%{http_code}' --max-time 320 \
+            -H "Authorization: Bearer ${CRON_SECRET}" "${SITE%/}/api/cron/${JOB}" || true)
+          code=${code:-000}
+          echo "${JOB}: HTTP ${code}"
+          if [ "${code}" = "200" ]; then
+            # counts only (numbers and booleans); errors stay in job_runs and /ops, not in public logs
+            jq -c '.details // {} | with_entries(select(.value | type == "number" or type == "boolean"))' body.json || true
+            exit 0
+          fi
+          if [ "${code}" -ge 300 ] && [ "${code}" -lt 400 ]; then
+            echo "::error::${JOB}: the site redirects; set RUDINI_SITE_URL to the address it redirects to"
+          elif [ "${code}" = "401" ]; then
+            echo "::error::${JOB}: unauthorized; CRON_SECRET differs from the one in Vercel"
+          else
+            echo "::error::${JOB} failed (HTTP ${code}); see job_runs in the database or /ops"
+          fi
+          exit 1
+
+  keepalive:
+    if: github.event.schedule == '30 9 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the schedule on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/rudini-crons.yml/enable"
